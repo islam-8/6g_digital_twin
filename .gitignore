@@ -1,0 +1,21 @@
+# Python virtual environments
+venv/
+env/
+ENV/
+
+# Python cache and bytecode
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.ipynb_checkpoints/
+
+# ML Models and Logs (Keep the code, drop the heavy weights)
+models/
+logs/
+results/
+
+# OS metadata
+.DS_Store
+Thumbs.db

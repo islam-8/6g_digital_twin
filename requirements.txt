@@ -1,0 +1,21 @@
+# 6G Digital Twin — Python Dependencies
+# Install with: pip install -r requirements.txt
+
+# Core ML / RL
+gymnasium>=0.29.0
+stable-baselines3[extra]>=2.3.0
+torch>=2.0.0
+
+# Scientific computing
+numpy>=1.24.0
+scipy>=1.11.0
+
+# Visualization & Dashboard
+streamlit>=1.35.0
+plotly>=5.20.0
+pandas>=2.0.0
+
+# Utilities
+tqdm>=4.66.0
+rich>=13.0.0
+tensorboard>=2.15.0
