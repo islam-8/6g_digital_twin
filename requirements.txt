@@ -8,6 +8,6 @@ scipy>=1.11
 matplotlib>=3.7
 
 # Interactive dashboard (dashboard.py)
-streamlit>=1.50
+streamlit>=1.68.0
 plotly>=5.20
 pandas>=2.0
