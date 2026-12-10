@@ -1,21 +1,17 @@
-# Python virtual environments
-venv/
-env/
-ENV/
-
-# Python cache and bytecode
+# Python
 __pycache__/
-*.pyc
-*.pyo
-*.pyd
+*.py[cod]
 .pytest_cache/
+.ruff_cache/
 .ipynb_checkpoints/
+venv/
+.venv/
 
-# ML Models and Logs (Keep the code, drop the heavy weights)
+# Training artefacts (the small pretrained model in pretrained/ and results/comparison.* are tracked)
 models/
 logs/
-results/
+results/quick/
 
-# OS metadata
+# OS
 .DS_Store
 Thumbs.db

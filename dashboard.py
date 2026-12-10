@@ -4,20 +4,31 @@
  Run with: streamlit run dashboard.py
 =============================================================================
 """
-import streamlit as st
-import numpy as np
-import plotly.graph_objects as go
-import plotly.express       as px
-from plotly.subplots        import make_subplots
-import time, os, sys
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import json
+import os
+import subprocess
+import sys
+import time
 
-from env.network_env  import SixGNetworkEnv
-from agents.baselines import ProportionalFairBaseline, StaticEqualBaseline
-from config           import (
-    GNB_POSITIONS, AREA_SIZE_M, SLICE_NAMES,
-    NUM_UE, NUM_GNB, SIM_STEPS
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+from plotly.subplots import make_subplots
+
+import evaluate
+from agents.baselines import get_all_baselines
+from config import (
+    AREA_SIZE_M,
+    NUM_GNB,
+    NUM_PRB,
+    NUM_UE,
+    RESULTS_PATH,
+    SIM_STEPS,
+    SLICE_NAMES,
+    UE_SLICE_IDS,
 )
+from env import SixGNetworkEnv
 
 # ──────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -48,18 +59,24 @@ st.markdown("""
 # ── Color palette ─────────────────────────────────────────────────────────────
 SLICE_COLORS = {"eMBB": "#00d4ff", "URLLC": "#ff6b35", "mMTC": "#7cfc00"}
 ALGO_COLORS  = {
-    "Static Equal Split":   "#888888",
-    "Proportional Fair":    "#ffa500",
-    "Max-SINR Greedy":      "#ff4444",
-    "PPO Agent (Ours)":     "#00ff88",
+    "Static Equal Split":     "#9aa4b2",
+    "Proportional Fair":      "#6b8ab8",
+    "Max-SINR Greedy":        "#c58a5a",
+    "Demand-Aware Heuristic": "#4f9d83",
+    "PPO agent":              "#d1495b",
 }
+
+
+def hex_to_rgba(color: str, alpha: float) -> str:
+    color = color.lstrip("#")
+    r, g, b = (int(color[i:i + 2], 16) for i in (0, 2, 4))
+    return f"rgba({r},{g},{b},{alpha})"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # SIDEBAR
 # ──────────────────────────────────────────────────────────────────────────────
-st.sidebar.image("https://img.icons8.com/nolan/96/antenna.png", width=80)
-st.sidebar.title("⚙️ Simulation Controls")
+st.sidebar.title("📡 Digital Twin")
 
 mode = st.sidebar.radio(
     "Dashboard Mode",
@@ -69,18 +86,19 @@ mode = st.sidebar.radio(
 
 sim_speed  = st.sidebar.slider("Simulation Speed", 1, 20, 5, 1,
                                 help="Steps rendered per second")
-algo_choice = st.sidebar.selectbox(
-    "Scheduling Algorithm",
-    ["Proportional Fair", "Static Equal", "Random Action"],
-)
+CONTROLLERS = {c.name: c for c in get_all_baselines()}
+_ppo = evaluate.load_ppo()
+if _ppo is not None:
+    CONTROLLERS[_ppo.name] = _ppo
+algo_choice = st.sidebar.selectbox("Controller", [*CONTROLLERS, "Random action"])
 n_ue_show = st.sidebar.slider("UEs to show", 5, NUM_UE, 20)
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("### 📡 Network Config")
 st.sidebar.markdown(f"- **gNodeBs**: {NUM_GNB}")
 st.sidebar.markdown(f"- **Total UEs**: {NUM_UE}")
-st.sidebar.markdown(f"- **Bandwidth**: 100 MHz")
-st.sidebar.markdown(f"- **Frequency**: 3.5 GHz")
+st.sidebar.markdown(f"- **PRBs per gNB**: {NUM_PRB} x 720 kHz")
+st.sidebar.markdown("- **Carrier**: 3.5 GHz, 3GPP UMa channel")
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -182,11 +200,11 @@ if mode == "🔴 Live Simulation":
 
     btn_col1, btn_col2, btn_col3 = st.columns(3)
     start_btn = btn_col1.button("▶ Start Simulation", type="primary",
-                                use_container_width=True)
+                                width="stretch")
     stop_btn  = btn_col2.button("⏹ Stop",
-                                use_container_width=True)
+                                width="stretch")
     reset_btn = btn_col3.button("🔄 Reset",
-                                use_container_width=True)
+                                width="stretch")
 
     if reset_btn:
         st.session_state.sim_running = False
@@ -202,25 +220,24 @@ if mode == "🔴 Live Simulation":
     # ── Run simulation ────────────────────────────────────────────────────
     if st.session_state.sim_running:
         env   = SixGNetworkEnv(seed=42)
-        agent = (ProportionalFairBaseline() if algo_choice == "Proportional Fair"
-                 else StaticEqualBaseline())
+        agent = CONTROLLERS.get(algo_choice)
 
         obs, _ = env.reset()
+        if agent is not None:
+            agent.reset()
 
         tput_hist   = {s: [] for s in SLICE_NAMES}
         lat_hist    = {s: [] for s in SLICE_NAMES}
         reward_hist = []
         steps_done  = 0
 
-        from env.network_env import UE_SLICE_IDS
-
         for step_i in range(SIM_STEPS):
             if not st.session_state.sim_running:
                 break
 
-            action = (agent.get_action(obs) if algo_choice != "Random Action"
-                      else env.action_space.sample())
-            obs, reward, done, _, info = env.step(action)
+            action = agent.get_action(obs) if agent is not None else env.action_space.sample()
+            obs, reward, terminated, truncated, info = env.step(action)
+            done = terminated or truncated
 
             for s in SLICE_NAMES:
                 tput_hist[s].append(info["tput_mbps"][s])
@@ -235,7 +252,7 @@ if mode == "🔴 Live Simulation":
                     env.ue_positions, UE_SLICE_IDS,
                     env.sinr_db, env.gnb_positions, env.serving_gnb
                 )
-                topo_placeholder.plotly_chart(fig_topo, use_container_width=True,
+                topo_placeholder.plotly_chart(fig_topo, width="stretch",
                                               key=f"topo_{step_i}")
 
                 # ── SINR histogram ────────────────────────────────────────
@@ -256,7 +273,7 @@ if mode == "🔴 Live Simulation":
                     barmode="overlay", showlegend=True,
                     legend=dict(orientation="h", y=1.15),
                 )
-                sinr_placeholder.plotly_chart(fig_sinr, use_container_width=True,
+                sinr_placeholder.plotly_chart(fig_sinr, width="stretch",
                                               key=f"sinr_{step_i}")
 
                 # ── KPI time series ───────────────────────────────────────
@@ -285,15 +302,15 @@ if mode == "🔴 Live Simulation":
                     height=220, margin=dict(l=5,r=5,t=30,b=5),
                     legend=dict(orientation="h", y=-0.2),
                 )
-                kpi_placeholder.plotly_chart(fig_kpi, use_container_width=True,
+                kpi_placeholder.plotly_chart(fig_kpi, width="stretch",
                                              key=f"kpi_{step_i}")
 
                 # ── Live metrics ──────────────────────────────────────────
                 m1, m2, m3, m4 = metric_placeholder.columns(4)
                 m1.metric("Step",    f"{steps_done}/{SIM_STEPS}")
                 m2.metric("Avg SINR", f"{env.sinr_db.mean():.1f} dB")
-                m3.metric("URLLC Lat",
-                          f"{np.mean(lat_hist['URLLC'][-20:]):.1f} ms")
+                m3.metric("URLLC delay",
+                          f"{np.mean(lat_hist['URLLC'][-20:]):.2f} ms")
                 m4.metric("Reward",   f"{np.mean(reward_hist[-20:]):.3f}")
 
             if done:
@@ -309,105 +326,102 @@ if mode == "🔴 Live Simulation":
 else:
     st.title("📊 Algorithm Benchmark — PPO vs Traditional Schedulers")
 
-    results_path = "results/comparison.npy"
-    if not os.path.exists(results_path):
-        st.warning("⚠️ No benchmark results found. Run `python evaluate.py` first.")
-        if st.button("▶ Run Quick Benchmark Now"):
-            with st.spinner("Running benchmark (this may take 1–2 min)..."):
-                import subprocess
-                subprocess.run([sys.executable, "evaluate.py"], cwd=os.getcwd())
+    if not os.path.exists(RESULTS_PATH):
+        st.warning("No benchmark results found. Run `python evaluate.py` first.")
+        if st.button("▶ Run benchmark now"):
+            with st.spinner("Running 20 episodes per controller (about a minute)..."):
+                subprocess.run([sys.executable, "evaluate.py", "--no-plot"], cwd=os.getcwd(), check=False)
                 st.rerun()
     else:
-        results = np.load(results_path, allow_pickle=True).item()
-        algos   = list(results.keys())
-        colors  = [ALGO_COLORS.get(a, "#888") for a in algos]
-
-        # ── Bar chart grid ────────────────────────────────────────────────
-        fig_bars = make_subplots(
-            rows=2, cols=3,
-            subplot_titles=[
-                "eMBB Throughput (Mbps)", "URLLC Throughput (Mbps)", "mMTC Throughput (Mbps)",
-                "eMBB Latency (ms)",      "URLLC Latency (ms) ↓ Better", "Mean Reward",
-            ]
+        with open(RESULTS_PATH) as f:
+            payload = json.load(f)
+        results = payload["results"]
+        meta = payload["meta"]
+        algos = list(results)
+        colors = [ALGO_COLORS.get(a, "#888888") for a in algos]
+        st.caption(
+            f"{meta['episodes']} held-out episodes of {meta['steps_per_episode']} steps per controller "
+            "(same seeds for all). Bars show the mean, whiskers one standard deviation."
         )
-        metrics = [
-            ("tput_eMBB_mbps",  1, 1), ("tput_URLLC_mbps", 1, 2), ("tput_mMTC_mbps", 1, 3),
-            ("lat_eMBB_ms",     2, 1), ("lat_URLLC_ms",    2, 2), ("mean_reward",     2, 3),
+
+        def mean(a, key):
+            return results[a][key]["mean"]
+
+        def std(a, key):
+            return results[a][key]["std"]
+
+        panels = [
+            ("Mean reward per step", "reward", 1.0),
+            ("eMBB throughput per UE (Mbit/s)", "tput_eMBB", 1.0),
+            ("URLLC delay within 1 ms (%)", "sla_URLLC", 100.0),
+            ("eMBB latency (ms)", "lat_eMBB", 1.0),
+            ("Energy (% of full-power input)", "energy", 100.0),
+            ("Dropped traffic (%)", "drop_ratio", 100.0),
         ]
-        for metric, row, col in metrics:
-            vals = [results[a].get(metric, 0) for a in algos]
+        fig_bars = make_subplots(rows=2, cols=3, subplot_titles=[p[0] for p in panels])
+        for i, (_, key, scale) in enumerate(panels):
             fig_bars.add_trace(go.Bar(
-                x=algos, y=vals,
-                marker_color=colors,
-                showlegend=False,
-            ), row=row, col=col)
-
+                x=algos, y=[mean(a, key) * scale for a in algos],
+                error_y=dict(type="data", array=[std(a, key) * scale for a in algos], thickness=1),
+                marker_color=colors, showlegend=False,
+            ), row=i // 3 + 1, col=i % 3 + 1)
         fig_bars.update_layout(
-            template="plotly_dark",
-            paper_bgcolor="rgba(13,17,23,1)",
-            plot_bgcolor ="rgba(13,17,23,1)",
-            height=550, margin=dict(l=10,r=10,t=50,b=10),
+            template="plotly_dark", paper_bgcolor="rgba(13,17,23,1)",
+            plot_bgcolor="rgba(13,17,23,1)", height=560, margin=dict(l=10, r=10, t=50, b=10),
         )
-        st.plotly_chart(fig_bars, use_container_width=True)
+        st.plotly_chart(fig_bars, width="stretch")
 
-        # ── Radar chart ──────────────────────────────────────────────────
-        st.subheader("🕸️ Multi-Dimensional KPI Radar")
-        radar_metrics = ["tput_eMBB_mbps", "tput_URLLC_mbps", "mean_reward",
-                         "mean_sinr_db", "mean_energy"]
-        radar_labels  = ["eMBB Tput", "URLLC Tput", "Reward", "SINR", "Energy Eff."]
-
-        fig_radar = go.Figure()
-        for algo, color in zip(algos, colors):
-            vals = [results[algo].get(m, 0) for m in radar_metrics]
-            # Normalize 0-1 relative to max
-            maxv = [max(results[a].get(m, 0) for a in algos) for m in radar_metrics]
-            norm = [v / max(mx, 1e-6) for v, mx in zip(vals, maxv)]
-            norm.append(norm[0])  # close the polygon
-
-            fig_radar.add_trace(go.Scatterpolar(
-                r=norm, theta=radar_labels + [radar_labels[0]],
-                fill="toself", name=algo,
-                line=dict(color=color, width=2),
-                fillcolor=color.replace(")", ",0.15)").replace("rgb", "rgba"),
-            ))
-
-        fig_radar.update_layout(
-            polar=dict(radialaxis=dict(visible=True, range=[0, 1])),
-            template="plotly_dark",
-            paper_bgcolor="rgba(13,17,23,1)",
-            height=400,
-        )
         col1, col2 = st.columns([2, 1])
-        col1.plotly_chart(fig_radar, use_container_width=True)
 
-        # ── Summary table ─────────────────────────────────────────────────
-        col2.subheader("📋 Summary Table")
-        import pandas as pd
-        rows = []
-        for algo in algos:
-            r = results[algo]
-            rows.append({
-                "Algorithm": algo,
-                "Reward":    f"{r.get('mean_reward',0):.3f}",
-                "URLLC Lat": f"{r.get('lat_URLLC_ms',0):.1f} ms",
-                "eMBB Tput": f"{r.get('tput_eMBB_mbps',0):.1f} M",
-                "Energy":    f"{r.get('mean_energy',0)*100:.0f}%",
-            })
-        df = pd.DataFrame(rows)
-        col2.dataframe(df, hide_index=True, use_container_width=True)
+        # radar: every axis is scaled so that 1 is the best controller and bigger is better
+        st.subheader("Radar (each axis relative to the best controller)")
+        axes = [
+            ("Reward", "reward", True), ("eMBB tput", "tput_eMBB", True),
+            ("URLLC SLA", "sla_URLLC", True), ("eMBB latency", "lat_eMBB", False),
+            ("Energy", "energy", False),
+        ]
+        fig_radar = go.Figure()
+        for algo, color in zip(algos, colors, strict=True):
+            values = []
+            for _, key, higher_is_better in axes:
+                column = [mean(a, key) for a in algos]
+                best = max(column) if higher_is_better else min(column)
+                value = mean(algo, key)
+                values.append(max(value, 1e-9) / max(best, 1e-9) if higher_is_better
+                              else max(best, 1e-9) / max(value, 1e-9))
+            labels = [a[0] for a in axes]
+            fig_radar.add_trace(go.Scatterpolar(
+                r=[*values, values[0]], theta=[*labels, labels[0]], fill="toself", name=algo,
+                line=dict(color=color, width=2), fillcolor=hex_to_rgba(color, 0.12),
+            ))
+        fig_radar.update_layout(
+            polar=dict(radialaxis=dict(visible=True, range=[0, 1.05])),
+            template="plotly_dark", paper_bgcolor="rgba(13,17,23,1)", height=420,
+        )
+        col1.plotly_chart(fig_radar, width="stretch")
 
-        # ── Improvement callouts ──────────────────────────────────────────
-        if "PPO Agent (Ours)" in results and "Proportional Fair" in results:
-            ppo = results["PPO Agent (Ours)"]
-            pf  = results["Proportional Fair"]
+        col2.subheader("Summary")
+        rows = [{
+            "Controller": a,
+            "Reward": f"{mean(a, 'reward'):.3f}",
+            "eMBB Mbit/s": f"{mean(a, 'tput_eMBB'):.1f}",
+            "URLLC ok": f"{100 * mean(a, 'sla_URLLC'):.0f}%",
+            "Energy": f"{100 * mean(a, 'energy'):.0f}%",
+        } for a in algos]
+        col2.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+        reference = "Proportional Fair"
+        if evaluate.PPO_NAME in results and reference in results:
             st.markdown("---")
-            st.subheader("🏆 PPO Agent Improvements vs Proportional Fair")
+            st.subheader(f"{evaluate.PPO_NAME} versus {reference}")
             c1, c2, c3, c4 = st.columns(4)
-            lat_imp  = (1 - ppo["lat_URLLC_ms"]  / max(pf["lat_URLLC_ms"],  0.001)) * 100
-            tput_imp = (ppo["tput_eMBB_mbps"]     / max(pf["tput_eMBB_mbps"],0.001) - 1) * 100
-            eng_imp  = (1 - ppo["mean_energy"]    / max(pf["mean_energy"],   0.001)) * 100
-            rew_imp  = (ppo["mean_reward"]         / max(pf["mean_reward"],   0.001) - 1) * 100
-            c1.metric("URLLC Latency",    f"{abs(lat_imp):.1f}% ↓",  delta=f"-{abs(lat_imp):.1f}%")
-            c2.metric("eMBB Throughput",  f"{tput_imp:.1f}% ↑",      delta=f"+{tput_imp:.1f}%")
-            c3.metric("Energy Saving",    f"{abs(eng_imp):.1f}% ↓",  delta=f"-{abs(eng_imp):.1f}%")
-            c4.metric("Total Reward",     f"{rew_imp:.1f}% ↑",       delta=f"+{rew_imp:.1f}%")
+            ppo = evaluate.PPO_NAME
+            c1.metric("Mean reward", f"{mean(ppo, 'reward'):.3f}",
+                      f"{mean(ppo, 'reward') - mean(reference, 'reward'):+.3f}")
+            c2.metric("eMBB throughput", f"{mean(ppo, 'tput_eMBB'):.1f} Mbit/s",
+                      f"{mean(ppo, 'tput_eMBB') - mean(reference, 'tput_eMBB'):+.1f}")
+            c3.metric("URLLC within budget", f"{100 * mean(ppo, 'sla_URLLC'):.1f}%",
+                      f"{100 * (mean(ppo, 'sla_URLLC') - mean(reference, 'sla_URLLC')):+.1f} pt")
+            c4.metric("Energy", f"{100 * mean(ppo, 'energy'):.1f}%",
+                      f"{100 * (mean(ppo, 'energy') - mean(reference, 'energy')):+.1f} pt",
+                      delta_color="inverse")
