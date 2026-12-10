@@ -5,7 +5,7 @@ stable-baselines3>=2.3
 torch>=2.0
 numpy>=1.24
 scipy>=1.11
-matplotlib>=3.7
+matplotlib>=3.11.2
 
 # Interactive dashboard (dashboard.py)
 streamlit>=1.50
