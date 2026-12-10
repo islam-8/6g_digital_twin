@@ -1,208 +1,133 @@
+"""Train the PPO agent (an xApp stand-in) on the digital twin.
+
+    python train.py                       # 500k steps, about 10-15 minutes on 2 CPU cores
+    python train.py --timesteps 50000     # quick run
+    python train.py --smoke               # one random episode, no training
+
+Training episodes use seeds 42.., checkpoint selection uses the validation seed 5000, and
+``evaluate.py`` reports on a third set of seeds (10000..), so the final numbers are held out.
+Observations are already scaled to [-1, 1] by the environment, so only the reward is normalised.
 """
-=============================================================================
- Train the PPO Agent — AI Brain for the 6G Digital Twin
- Features:
-   • Curriculum learning (start easy, increase difficulty)
-   • TensorBoard logging
-   • Best-model checkpointing
-   • Early stopping on reward plateau
-=============================================================================
-"""
-import os, sys, time
+
+import argparse
+import os
+import time
+
 import numpy as np
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-
+import torch
 from stable_baselines3 import PPO
-from stable_baselines3.common.callbacks import (
-    EvalCallback, CheckpointCallback, BaseCallback
-)
-from stable_baselines3.common.monitor    import Monitor
-from stable_baselines3.common.vec_env    import DummyVecEnv, VecNormalize
-from stable_baselines3.common.utils      import set_random_seed
+from stable_baselines3.common.callbacks import EvalCallback
+from stable_baselines3.common.monitor import Monitor
+from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
-from env.network_env import SixGNetworkEnv
 from config import (
-    TOTAL_TIMESTEPS, LEARNING_RATE, N_STEPS, BATCH_SIZE,
-    N_EPOCHS, GAMMA, GAE_LAMBDA, CLIP_RANGE, ENT_COEF,
-    POLICY_KWARGS, MODEL_SAVE_PATH, LOG_DIR
+    BATCH_SIZE,
+    CLIP_RANGE,
+    ENT_COEF,
+    GAE_LAMBDA,
+    GAMMA,
+    LEARNING_RATE,
+    LOG_DIR,
+    MODEL_SAVE_PATH,
+    N_EPOCHS,
+    N_STEPS,
+    POLICY_KWARGS,
+    TOTAL_TIMESTEPS,
 )
+from env import SixGNetworkEnv, make_env
+
+TRAIN_SEED = 42
+VALIDATION_SEED = 5000
+OUT_DIR = os.path.dirname(MODEL_SAVE_PATH)  # models/
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# CUSTOM CALLBACK: Log per-slice KPIs to TensorBoard
-# ──────────────────────────────────────────────────────────────────────────────
-class KPILoggerCallback(BaseCallback):
-    """
-    After each episode, log per-slice average throughput and latency
-    to TensorBoard so you can see the agent learning over time.
-    """
-    def __init__(self, verbose=0):
-        super().__init__(verbose)
-        self.episode_rewards = []
-        self.n_episodes      = 0
-
-    def _on_step(self) -> bool:
-        for info in self.locals.get("infos", []):
-            if "episode" in info:
-                self.n_episodes += 1
-                ep_rew = info["episode"]["r"]
-                self.episode_rewards.append(ep_rew)
-                self.logger.record("train/episode_reward", ep_rew)
-                self.logger.record("train/n_episodes",     self.n_episodes)
-
-        # Every 10k steps, log mean reward
-        if self.num_timesteps % 10_000 == 0:
-            if self.episode_rewards:
-                self.logger.record(
-                    "train/mean_ep_reward_100",
-                    np.mean(self.episode_rewards[-100:])
-                )
-        return True
+def make_train_env(n_envs: int, seed: int = TRAIN_SEED) -> VecNormalize:
+    envs = DummyVecEnv([lambda i=i: Monitor(make_env(seed + i)) for i in range(n_envs)])
+    return VecNormalize(envs, norm_obs=False, norm_reward=True, gamma=GAMMA)
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# ENV FACTORY
-# ──────────────────────────────────────────────────────────────────────────────
-def make_env(seed: int = 0):
-    def _init():
-        env = SixGNetworkEnv(seed=seed)
-        env = Monitor(env)
-        return env
-    set_random_seed(seed)
-    return _init
+def make_validation_env() -> VecNormalize:
+    envs = DummyVecEnv([lambda: Monitor(make_env(VALIDATION_SEED))])
+    return VecNormalize(envs, training=False, norm_obs=False, norm_reward=False)
 
 
-def make_vec_env(n_envs: int = 4, seed: int = 42) -> VecNormalize:
-    """
-    Create vectorized + observation-normalized environment.
-    VecNormalize is CRITICAL for DRL stability — normalizes obs to ~N(0,1).
-    """
-    envs = DummyVecEnv([make_env(seed + i) for i in range(n_envs)])
-    envs = VecNormalize(
-        envs,
-        norm_obs     = True,
-        norm_reward  = True,
-        clip_obs     = 10.0,
-        clip_reward  = 10.0,
-        gamma        = GAMMA,
-    )
-    return envs
+def train(
+    total_timesteps: int = TOTAL_TIMESTEPS,
+    n_envs: int = 4,
+    seed: int = TRAIN_SEED,
+    ent_coef: float = ENT_COEF,
+    log_std_init: float = 0.0,
+    out_dir: str = OUT_DIR,
+) -> PPO:
+    torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+    os.makedirs(out_dir, exist_ok=True)
+    model_path = os.path.join(out_dir, os.path.basename(MODEL_SAVE_PATH))
+    best_dir = os.path.join(out_dir, "best")
 
-
-# ──────────────────────────────────────────────────────────────────────────────
-# MAIN TRAINING LOOP
-# ──────────────────────────────────────────────────────────────────────────────
-def train(total_timesteps: int = TOTAL_TIMESTEPS, n_envs: int = 4):
-    os.makedirs(LOG_DIR,                       exist_ok=True)
-    os.makedirs(os.path.dirname(MODEL_SAVE_PATH), exist_ok=True)
-    os.makedirs("models/checkpoints",          exist_ok=True)
-
-    print("=" * 60)
-    print("  6G Digital Twin — PPO Training")
-    print("=" * 60)
-    print(f"  Timesteps  : {total_timesteps:,}")
-    print(f"  Parallel Envs: {n_envs}")
-    print(f"  Log dir    : {LOG_DIR}")
-    print("=" * 60)
-
-    # ── Create environments ──────────────────────────────────────────────
-    train_env = make_vec_env(n_envs=n_envs, seed=42)
-    eval_env  = make_vec_env(n_envs=1,      seed=999)
-
-    # ── Callbacks ───────────────────────────────────────────────────────
-    checkpoint_cb = CheckpointCallback(
-        save_freq     = 50_000,
-        save_path     = "models/checkpoints/",
-        name_prefix   = "ppo_6g",
-        verbose       = 1,
-    )
-
-    eval_cb = EvalCallback(
-        eval_env,
-        best_model_save_path = "models/best/",
-        log_path             = LOG_DIR + "eval/",
-        eval_freq            = 25_000,
-        n_eval_episodes      = 5,
-        deterministic        = True,
-        verbose              = 1,
-    )
-
-    kpi_cb = KPILoggerCallback(verbose=0)
-
-    # ── Build PPO agent ──────────────────────────────────────────────────
     model = PPO(
-        policy          = "MlpPolicy",
-        env             = train_env,
-        learning_rate   = LEARNING_RATE,
-        n_steps         = N_STEPS,
-        batch_size      = BATCH_SIZE,
-        n_epochs        = N_EPOCHS,
-        gamma           = GAMMA,
-        gae_lambda      = GAE_LAMBDA,
-        clip_range      = CLIP_RANGE,
-        ent_coef        = ENT_COEF,
-        policy_kwargs   = POLICY_KWARGS,
-        tensorboard_log = LOG_DIR,
-        verbose         = 1,
-        seed            = 42,
+        "MlpPolicy",
+        make_train_env(n_envs, seed),
+        learning_rate=LEARNING_RATE,
+        n_steps=N_STEPS,
+        batch_size=BATCH_SIZE,
+        n_epochs=N_EPOCHS,
+        gamma=GAMMA,
+        gae_lambda=GAE_LAMBDA,
+        clip_range=CLIP_RANGE,
+        ent_coef=ent_coef,
+        policy_kwargs={**POLICY_KWARGS, "log_std_init": log_std_init},
+        tensorboard_log=None,  # set to LOG_DIR and `pip install tensorboard` to inspect curves
+        verbose=1,
+        seed=seed,
+        device="cpu",
     )
+    n_params = sum(p.numel() for p in model.policy.parameters())
+    print(f"PPO, {total_timesteps:,} steps, {n_envs} envs, {n_params:,} parameters")
 
-    print(f"\n  Policy architecture: {POLICY_KWARGS['net_arch']}")
-    print(f"  Total parameters  : "
-          f"{sum(p.numel() for p in model.policy.parameters()):,}\n")
-
-    # ── Train ────────────────────────────────────────────────────────────
-    t_start = time.time()
-    model.learn(
-        total_timesteps      = total_timesteps,
-        callback             = [checkpoint_cb, eval_cb, kpi_cb],
-        tb_log_name          = "PPO_6G_Agent",
-        reset_num_timesteps  = True,
-        progress_bar         = True,
+    best = EvalCallback(
+        make_validation_env(),
+        best_model_save_path=best_dir,
+        log_path=os.path.join(LOG_DIR, os.path.basename(out_dir), "eval"),
+        eval_freq=max(1, 20_000 // n_envs),
+        n_eval_episodes=5,
+        deterministic=True,
+        verbose=1,
     )
-    elapsed = time.time() - t_start
-
-    # ── Save final model + normalizer ────────────────────────────────────
-    model.save(MODEL_SAVE_PATH)
-    train_env.save("models/vec_normalize.pkl")
-
-    print(f"\n✅ Training complete in {elapsed/60:.1f} min")
-    print(f"   Model saved → {MODEL_SAVE_PATH}.zip")
-    print(f"   VecNormalize → models/vec_normalize.pkl")
-
-    return model, train_env
+    start = time.time()
+    model.learn(total_timesteps=total_timesteps, callback=best, progress_bar=False)
+    model.save(model_path)
+    minutes = (time.time() - start) / 60
+    print(f"done in {minutes:.1f} min -> {model_path}.zip and {best_dir}/best_model.zip")
+    return model
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# QUICK SMOKE TEST (1 episode without training)
-# ──────────────────────────────────────────────────────────────────────────────
-def smoke_test():
-    print("Running smoke test (1 episode)...")
+def smoke_test() -> None:
     env = SixGNetworkEnv(seed=0)
     obs, _ = env.reset()
-    total_r = 0.0
-    for _ in range(500):
-        action = env.action_space.sample()
-        obs, r, done, _, info = env.step(action)
-        total_r += r
-        if done:
-            break
-    print(f"  Obs shape    : {obs.shape}")
-    print(f"  Action shape : {action.shape}")
-    print(f"  Total reward : {total_r:.3f}")
-    print(f"  Mean SINR    : {info['sinr_db']:.1f} dB")
-    print("  Smoke test PASSED ✓")
+    total, steps, done = 0.0, 0, False
+    while not done:
+        obs, reward, terminated, truncated, info = env.step(env.action_space.sample())
+        total += reward
+        steps += 1
+        done = terminated or truncated
+    print(
+        f"{steps} steps, observation {obs.shape}, total reward {total:.1f}, "
+        f"mean SINR {info['sinr_db']:.1f} dB. OK"
+    )
 
 
 if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--smoke",      action="store_true", help="Run smoke test only")
-    parser.add_argument("--timesteps",  type=int, default=TOTAL_TIMESTEPS)
-    parser.add_argument("--n_envs",     type=int, default=4)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--smoke", action="store_true", help="run one random episode and exit")
+    parser.add_argument("--timesteps", type=int, default=TOTAL_TIMESTEPS)
+    parser.add_argument("--n_envs", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=TRAIN_SEED)
+    parser.add_argument("--ent-coef", type=float, default=ENT_COEF)
+    parser.add_argument("--log-std-init", type=float, default=0.0, help="initial log std of the policy")
+    parser.add_argument("--out", default=OUT_DIR, help="directory for the model and best checkpoint")
     args = parser.parse_args()
-
     if args.smoke:
         smoke_test()
     else:
-        train(total_timesteps=args.timesteps, n_envs=args.n_envs)
+        np.set_printoptions(precision=3, suppress=True)
+        train(args.timesteps, args.n_envs, args.seed, args.ent_coef, args.log_std_init, args.out)

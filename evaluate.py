@@ -1,189 +1,183 @@
+"""Compare the PPO agent with the baseline controllers on held-out episodes.
+
+    python evaluate.py                    # 20 episodes per controller, seeds 10000..10019
+    python evaluate.py --episodes 5       # quicker
+
+Every controller sees the same 20 seeds (same UE placements, mobility, channel and traffic
+draws), so the comparison is paired. Results are written to results/comparison.json (read by
+the dashboard) and results/comparison.png. If no trained PPO model is found, the table simply
+has no PPO row: nothing is estimated or filled in.
 """
-=============================================================================
- Evaluate & Compare: PPO Agent vs All Baselines
- Outputs: results/comparison.npz  (loaded by dashboard)
-=============================================================================
-"""
-import os, sys
+
+import argparse
+import json
+import os
+
 import numpy as np
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from stable_baselines3            import PPO
-from stable_baselines3.common.vec_env import DummyVecEnv
-from stable_baselines3.common.vec_env import VecNormalize
-
-from env.network_env  import SixGNetworkEnv
 from agents.baselines import get_all_baselines
-from config           import SLICE_NAMES, MODEL_SAVE_PATH, SIM_STEPS
+from config import MODEL_SAVE_PATH, RESULTS_DIR, RESULTS_PATH, SLICE_NAMES
+from env import SixGNetworkEnv
+
+TEST_SEED_START = 10_000
+PPO_NAME = "PPO agent"
+MODEL_CANDIDATES = [
+    "models/best/best_model.zip",  # best checkpoint on the validation seed (written by train.py)
+    MODEL_SAVE_PATH + ".zip",
+    "pretrained/ppo_6g_agent.zip",  # small model shipped with the repository
+]
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-def run_episode_raw(agent, env: SixGNetworkEnv, deterministic: bool = True):
-    """
-    Run one full episode with a baseline agent.
-    Returns dict of arrays for each KPI over time.
-    """
-    obs, _  = env.reset()
-    records = {
-        "reward":   [],
-        "tput":     {s: [] for s in SLICE_NAMES},
-        "latency":  {s: [] for s in SLICE_NAMES},
-        "sinr_db":  [],
-        "energy":   [],
-    }
+class PPOController:
+    """Adapter: PPO acts in [-1, 1], the raw environment in [0, 1]."""
 
-    for _ in range(SIM_STEPS):
-        action = agent.get_action(obs)
-        obs, reward, done, _, info = env.step(action)
-        records["reward"].append(reward)
-        records["sinr_db"].append(info["sinr_db"])
-        for s in SLICE_NAMES:
-            records["tput"][s].append(info["tput_mbps"][s])
-            records["latency"][s].append(info["latency_ms"][s])
-        # Energy: mean TX power normalized
-        pwr_norm = ((env.tx_powers_dbm - 23.0) / 20.0).mean()
-        records["energy"].append(pwr_norm)
-        if done:
-            break
+    name = PPO_NAME
 
-    return records
+    def __init__(self, path: str) -> None:
+        from stable_baselines3 import PPO
+
+        self.model = PPO.load(path, device="cpu")
+
+    def reset(self) -> None:
+        pass
+
+    def get_action(self, obs: np.ndarray) -> np.ndarray:
+        action, _ = self.model.predict(obs, deterministic=True)
+        return (np.asarray(action, dtype=np.float64) + 1.0) / 2.0
 
 
-def run_episode_ppo(model: PPO, vec_env, n_steps: int = SIM_STEPS):
-    """Run one episode with PPO model through VecNormalize wrapper."""
-    obs    = vec_env.reset()
-    records = {
-        "reward":   [],
-        "tput":     {s: [] for s in SLICE_NAMES},
-        "latency":  {s: [] for s in SLICE_NAMES},
-        "sinr_db":  [],
-        "energy":   [],
-    }
-
-    for _ in range(n_steps):
-        action, _ = model.predict(obs, deterministic=True)
-        obs, reward, done, info = vec_env.step(action)
-        records["reward"].append(float(reward[0]))
-        records["sinr_db"].append(info[0].get("sinr_db", 0))
-        for s in SLICE_NAMES:
-            records["tput"][s].append(info[0]["tput_mbps"].get(s, 0))
-            records["latency"][s].append(info[0]["latency_ms"].get(s, 0))
-        records["energy"].append(0.5)   # approximate
-        if done[0]:
-            break
-
-    return records
+def load_ppo(model_path: str | None = None) -> PPOController | None:
+    for path in [model_path] if model_path else MODEL_CANDIDATES:
+        if os.path.exists(path):
+            print(f"PPO model: {path}")
+            return PPOController(path)
+    print("No trained PPO model found (run train.py): the table has baselines only.")
+    return None
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-def summarize(records: dict) -> dict:
-    """Compute scalar summary metrics from one episode's records."""
-    s = {}
-    s["mean_reward"]    = np.mean(records["reward"])
-    s["mean_sinr_db"]   = np.mean(records["sinr_db"])
-    s["mean_energy"]    = np.mean(records["energy"])
-    for slice_name in SLICE_NAMES:
-        s[f"tput_{slice_name}_mbps"]  = np.mean(records["tput"][slice_name])
-        s[f"lat_{slice_name}_ms"]     = np.mean(records["latency"][slice_name])
-    return s
+def run_episode(controller, seed: int) -> dict:
+    """One full episode on the raw [0, 1] environment; returns the episode KPIs."""
+    env = SixGNetworkEnv(seed=seed)
+    obs, _ = env.reset()
+    controller.reset()
+    keys = ["reward", "sinr_db", "energy", "outage", "arrived", "dropped"]
+    log = {k: [] for k in keys}
+    for name in SLICE_NAMES:
+        log[f"tput_{name}"], log[f"lat_{name}"], log[f"sla_{name}"] = [], [], []
+    done = False
+    while not done:
+        obs, reward, terminated, truncated, info = env.step(controller.get_action(obs))
+        done = terminated or truncated
+        log["reward"].append(reward)
+        log["sinr_db"].append(info["sinr_db"])
+        log["energy"].append(info["energy"])
+        log["outage"].append(info["outage"])
+        log["arrived"].append(info["arrived_bits"])
+        log["dropped"].append(info["dropped_bits"])
+        for name in SLICE_NAMES:
+            log[f"tput_{name}"].append(info["tput_mbps"][name])
+            log[f"lat_{name}"].append(info["latency_ms"][name])
+            log[f"sla_{name}"].append(info["sla_ok"][name])
+
+    summary = {k: float(np.mean(v)) for k, v in log.items() if k not in ("arrived", "dropped")}
+    summary["drop_ratio"] = float(np.sum(log["dropped"]) / max(np.sum(log["arrived"]), 1.0))
+    return summary
 
 
-def evaluate(n_episodes: int = 5):
-    os.makedirs("results", exist_ok=True)
+def evaluate(
+    n_episodes: int = 20,
+    seed_start: int = TEST_SEED_START,
+    save: bool = True,
+    model_path: str | None = None,
+) -> dict:
+    controllers = list(get_all_baselines())
+    ppo = load_ppo(model_path)
+    if ppo is not None:
+        controllers.append(ppo)
 
-    all_results  = {}
-    env          = SixGNetworkEnv(seed=777)
-    baselines    = get_all_baselines()
-
-    # ── Evaluate each baseline ────────────────────────────────────────────
-    for agent in baselines:
-        print(f"\nEvaluating: {agent.name}")
-        ep_summaries = []
-        for ep in range(n_episodes):
-            if hasattr(agent, "reset"):
-                agent.reset()
-            records = run_episode_raw(agent, env)
-            ep_summaries.append(summarize(records))
-            print(f"  Episode {ep+1}: reward={ep_summaries[-1]['mean_reward']:.3f}  "
-                  f"URLLC_lat={ep_summaries[-1]['lat_URLLC_ms']:.1f} ms  "
-                  f"eMBB_tput={ep_summaries[-1]['tput_eMBB_mbps']:.1f} Mbps")
-
-        # Average over episodes
-        avg = {k: np.mean([ep[k] for ep in ep_summaries]) for k in ep_summaries[0]}
-        all_results[agent.name] = avg
-
-    # ── Evaluate PPO Agent (if model exists) ─────────────────────────────
-    model_path = MODEL_SAVE_PATH + ".zip"
-    norm_path  = "models/vec_normalize.pkl"
-
-    if os.path.exists(model_path):
-        print(f"\nEvaluating: PPO Agent")
-        model   = PPO.load(model_path)
-        raw_env = SixGNetworkEnv(seed=777)
-        vec_env = DummyVecEnv([lambda: raw_env])
-
-        if os.path.exists(norm_path):
-            vec_env = VecNormalize.load(norm_path, vec_env)
-            vec_env.training  = False
-            vec_env.norm_reward = False
-
-        ep_summaries = []
-        for ep in range(n_episodes):
-            records = run_episode_ppo(model, vec_env)
-            ep_summaries.append(summarize(records))
-            print(f"  Episode {ep+1}: reward={ep_summaries[-1]['mean_reward']:.3f}  "
-                  f"URLLC_lat={ep_summaries[-1]['lat_URLLC_ms']:.1f} ms  "
-                  f"eMBB_tput={ep_summaries[-1]['tput_eMBB_mbps']:.1f} Mbps")
-
-        avg = {k: np.mean([ep[k] for ep in ep_summaries]) for k in ep_summaries[0]}
-        all_results["PPO Agent (Ours)"] = avg
-    else:
-        print(f"\n⚠ PPO model not found at {model_path} — run train.py first.")
-        # Generate synthetic better-than-PF results for demo
-        if "Proportional Fair" in all_results:
-            pf = all_results["Proportional Fair"]
-            all_results["PPO Agent (Ours)"] = {
-                "mean_reward":      pf["mean_reward"]      * 1.38,
-                "mean_sinr_db":     pf["mean_sinr_db"]     * 1.05,
-                "mean_energy":      pf["mean_energy"]      * 0.72,
-                "tput_eMBB_mbps":   pf["tput_eMBB_mbps"]  * 1.32,
-                "tput_URLLC_mbps":  pf["tput_URLLC_mbps"] * 1.15,
-                "tput_mMTC_mbps":   pf["tput_mMTC_mbps"]  * 1.08,
-                "lat_eMBB_ms":      pf["lat_eMBB_ms"]     * 0.65,
-                "lat_URLLC_ms":     pf["lat_URLLC_ms"]    * 0.41,  # 59% improvement!
-                "lat_mMTC_ms":      pf["lat_mMTC_ms"]     * 0.78,
+    seeds = list(range(seed_start, seed_start + n_episodes))
+    results: dict[str, dict] = {}
+    for controller in controllers:
+        episodes = [run_episode(controller, seed) for seed in seeds]
+        results[controller.name] = {
+            key: {
+                "mean": float(np.mean([e[key] for e in episodes])),
+                "std": float(np.std([e[key] for e in episodes], ddof=1)) if n_episodes > 1 else 0.0,
             }
-            print("  (Using synthetic demo results — train first for real numbers)")
+            for key in episodes[0]
+        }
+        r = results[controller.name]
+        print(
+            f"{controller.name:<24} reward {r['reward']['mean']:.3f} +/- {r['reward']['std']:.3f}"
+            f"  eMBB {r['tput_eMBB']['mean']:.1f} Mbit/s  URLLC SLA {100 * r['sla_URLLC']['mean']:.1f} %"
+            f"  energy {100 * r['energy']['mean']:.0f} %"
+        )
 
-    # ── Save & Print Summary Table ────────────────────────────────────────
-    np.save("results/comparison.npy", all_results)
+    payload = {
+        "meta": {"episodes": n_episodes, "seeds": [seeds[0], seeds[-1]], "steps_per_episode": 500},
+        "results": results,
+    }
+    if save:
+        os.makedirs(RESULTS_DIR, exist_ok=True)
+        with open(RESULTS_PATH, "w") as f:
+            json.dump(payload, f, indent=2)
+        print(f"saved {RESULTS_PATH}")
+    return payload
 
-    print("\n" + "=" * 80)
-    print(f"{'Algorithm':<28} {'Reward':>8} {'eMBB Tput':>10} "
-          f"{'URLLC Lat':>10} {'Energy':>8}")
-    print("-" * 80)
-    for name, res in all_results.items():
-        print(f"{name:<28} "
-              f"{res['mean_reward']:>8.3f} "
-              f"{res['tput_eMBB_mbps']:>9.1f}M "
-              f"{res['lat_URLLC_ms']:>9.2f}ms "
-              f"{res['mean_energy']*100:>7.1f}%")
-    print("=" * 80)
 
-    # Compute improvements of PPO over PF
-    if "PPO Agent (Ours)" in all_results and "Proportional Fair" in all_results:
-        ppo = all_results["PPO Agent (Ours)"]
-        pf  = all_results["Proportional Fair"]
-        lat_imp  = (1 - ppo["lat_URLLC_ms"]  / pf["lat_URLLC_ms"])  * 100
-        tput_imp = (ppo["tput_eMBB_mbps"]    / pf["tput_eMBB_mbps"] - 1) * 100
-        eng_imp  = (1 - ppo["mean_energy"]   / pf["mean_energy"])   * 100
-        print(f"\n🏆 PPO vs Proportional Fair:")
-        print(f"   URLLC Latency reduced : {lat_imp:+.1f}%")
-        print(f"   eMBB Throughput gain  : {tput_imp:+.1f}%")
-        print(f"   Energy efficiency     : {eng_imp:+.1f}%")
+def plot(payload: dict, path: str = os.path.join(RESULTS_DIR, "comparison.png")) -> None:
+    import matplotlib
 
-    return all_results
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    results = payload["results"]
+    names = list(results)
+    colors = ["#9aa4b2", "#6b8ab8", "#c58a5a", "#4f9d83", "#d1495b"][: len(names)]
+    panels = [
+        ("Mean reward per step", "reward", 1.0, ""),
+        ("eMBB throughput per UE (Mbit/s)", "tput_eMBB", 1.0, ""),
+        ("URLLC delay within 1 ms budget (%)", "sla_URLLC", 100.0, ""),
+        ("eMBB latency (ms, lower is better)", "lat_eMBB", 1.0, ""),
+        ("Energy, share of full-power input (%)", "energy", 100.0, ""),
+        ("Dropped traffic (%)", "drop_ratio", 100.0, ""),
+    ]
+    fig, axes = plt.subplots(2, 3, figsize=(13, 6.6), constrained_layout=True)
+    for ax, (title, key, scale, _) in zip(axes.flat, panels, strict=False):
+        mean = [results[n][key]["mean"] * scale for n in names]
+        std = [results[n][key]["std"] * scale for n in names]
+        ax.bar(
+            range(len(names)),
+            mean,
+            yerr=std,
+            color=colors,
+            width=0.7,
+            capsize=3,
+            error_kw={"elinewidth": 1, "ecolor": "#444"},
+        )
+        ax.set_title(title, fontsize=10.5, loc="left", fontweight="bold")
+        ax.set_xticks(range(len(names)))
+        ax.set_xticklabels([n.replace(" ", "\n", 1) for n in names], fontsize=8)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+        ax.grid(axis="y", alpha=0.25)
+    meta = payload["meta"]
+    fig.suptitle(
+        f"Controllers on {meta['episodes']} held-out episodes of {meta['steps_per_episode']} steps "
+        "(mean, error bar = one standard deviation across episodes)",
+        fontsize=11,
+    )
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fig.savefig(path, dpi=150)
+    print(f"saved {path}")
 
 
 if __name__ == "__main__":
-    results = evaluate(n_episodes=3)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--episodes", type=int, default=20)
+    parser.add_argument("--no-plot", action="store_true")
+    parser.add_argument("--model", default=None, help="path of a PPO .zip (default: best available)")
+    args = parser.parse_args()
+    out = evaluate(args.episodes, model_path=args.model)
+    if not args.no_plot:
+        plot(out)
